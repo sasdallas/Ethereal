@@ -48,7 +48,7 @@ Artificial intelligence is **permitted** for:
 - Local experimentations that are not pushed to master
 - Locating bugs within the kernel given a list of symptoms
 - Writing small bugfixes for bugs (i.e., ideally single line or single block of code, full design flaws must be evaluated by developer).
-- Reading through large codebases (assuming a human double-checks) such as Linux or NetBSD.
+- Reading through the codebase
 - Explaining foreign concepts (when this information is harder to access than say, a google search or whatever)
 - Generating repetitive files
   - Clarification: By repetitive, this would mean like lists of sources, repetitive build scripts, header file definitions, etc.
