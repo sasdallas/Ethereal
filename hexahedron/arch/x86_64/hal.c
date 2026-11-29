@@ -192,8 +192,6 @@ static void hal_init_stage2() {
     // Initialize ACPI and collect SMP information
     smp_info_t *smp = hal_initACPI();
 
-    // Clock initialize
-    clock2_init();
 
     // Collect AP info for CPU0
     smp_collectAPInfo(0);
