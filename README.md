@@ -118,7 +118,6 @@ Note that this list includes only required libraries for OS build.
 - tinf (zlib license): [available here](https://github.com/jibsen/tinf/)
 - json-parser (BSD 2-clause license): [available here](https://github.com/json-parser/json-parser)
 - flanterm (BSD 2-clause license): [available here](https://github.com/Mintsuki/Flanterm)
-- tiny-regex-c (public domain): [available here](https://github.com/kokke/tiny-regex-c)
 - stb_image (public domain)
 
 Certain external components are by the same developer (that's me), however may follow a different license:
