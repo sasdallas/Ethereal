@@ -63,6 +63,18 @@ typedef struct arch_context {
     uintptr_t rip;
 } arch_context_t;
 
+// more minified for kernel saving, not by much though. just skips saving
+typedef struct arch_userfault_context {
+    uintptr_t rsp;
+    uintptr_t rbp;
+    uintptr_t rbx;
+    uintptr_t r12;
+    uintptr_t r13;
+    uintptr_t r14;
+    uintptr_t r15;
+    uintptr_t rip;
+} arch_userfault_context_t;
+
 struct thread;
 struct signal_frame;
 
@@ -143,5 +155,27 @@ int arch_prepare_signal_frame(struct thread *thread, int signal, registers_t *re
  * @param uctx User context
  */
 int arch_restore_signal_frame(struct thread *thr, struct _registers *regs, void *uctx);
+
+/**
+ * @brief Prepare userfault context
+ * Saves the current context into ctx, this allows one to trigger a fault and then
+ * the page fault handler will restore the context with a return value of -EFAULT. 
+ */
+int arch_save_userfault(arch_userfault_context_t *ctx);
+
+/**
+ * @brief Restore userfault context
+ */
+static inline void arch_restore_userfault(registers_t *regs, int rval, arch_userfault_context_t *ctx) {
+    regs->rip = ctx->rip;
+    regs->rbp = ctx->rbp;
+    regs->rsp = ctx->rsp;
+    regs->r12 = ctx->r12;
+    regs->r13 = ctx->r13;
+    regs->r14 = ctx->r14;
+    regs->r15 = ctx->r15;
+    regs->rbx = ctx->rbx;
+    regs->rax = rval;
+}
 
 #endif

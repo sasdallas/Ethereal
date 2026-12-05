@@ -134,6 +134,7 @@ list(APPEND __MEMORY_SOURCES
     mm/vmminit.c
     mm/vmmrange.c
     mm/vmmspecial.c
+    mm/usercopy.c
 )
 
 list(APPEND __SUBSYSTEM_SOURCES
@@ -163,6 +164,7 @@ list(APPEND __TASK_SOURCES
     task/thread.c
     task/workqueue.c
     task/itimer.c
+    task/usercopy.c
 )
 
 list(APPEND __SYSCALL_SOURCES

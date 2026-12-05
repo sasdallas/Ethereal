@@ -30,6 +30,8 @@
 #include <kernel/task/futex.h>
 #include <kernel/task/session.h>
 #include <kernel/task/itimer.h>
+
+#include <kernel/mm/usercopy.h>
 #include <kernel/fs/systemfs.h>
 
 #include <kernel/subsystems/auth.h>

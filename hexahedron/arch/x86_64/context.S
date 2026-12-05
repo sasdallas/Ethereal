@@ -200,3 +200,20 @@ arch_handle_threadexit:
 
     movq %rsi, %rdi
     jmp thread_safeExit
+
+
+.global arch_save_userfault
+arch_save_userfault:
+    // ctx is passed in RDI
+    leaq 8(%rsp), %rax // reads the RSP from the stack
+    movq %rax, 0(%rdi)
+    movq %rbp, 8(%rdi)
+    movq %rbx, 16(%rdi)
+    movq %r12, 24(%rdi)
+    movq %r13, 32(%rdi)
+    movq %r14, 40(%rdi)
+    movq %r15, 48(%rdi)
+    movq (%rsp), %rax // reads IP from the stack
+    movq %rax, 56(%rdi)
+    xorq %rax, %rax
+    ret

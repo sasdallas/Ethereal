@@ -61,6 +61,36 @@ static int arch_mmu_pf_readable(uintptr_t addr) {
 }
 
 /**
+ * @brief Dump the MMU frame
+ */
+static void arch_mmu_pf_print_frame(uintptr_t ip) {
+    // try to look up the RIP
+    vmm_space_t *vm = current_cpu->current_context->space;
+
+    // tryAcquire is safe in this context
+    if (mutex_tryAcquire(vm->mut)) {
+        vmm_memory_range_t *r = vmm_getRange(vm, ip, 1);
+
+        if (r) {
+            if (r->vmm_flags & VM_FLAG_FILE) {
+                dprintf(ERR, "  0x%llx (%s+0x%x)\n", ip, r->file.node->path, r->file.offset +  (ip - r->start));
+            } else if (r->vmm_flags & VM_FLAG_DEVICE) {
+                dprintf(ERR, "  0x%llx (device memory)\n", ip);
+            } else {
+                dprintf(ERR, "  0x%llx (anonymous memory %c%c%c)\n", ip, (r->mmu_flags & MMU_FLAG_PRESENT) ? 'r' : '-', (r->mmu_flags & MMU_FLAG_WRITE) ? 'w' : '-', (r->mmu_flags & MMU_FLAG_NOEXEC) ? '-' : 'x');
+            }
+        } else {
+            dprintf(ERR, "  0x%llx (invalid memory range)\n", ip);
+        }
+
+        mutex_release(vm->mut);
+    } else {
+        dprintf(ERR, "  0x%llx (mutex wuz locked)\n", ip);
+    }
+
+}
+
+/**
  * @brief MMU user page fault debugger
  */
 void arch_mmu_pf_user(registers_t *regs, uintptr_t cr2) {
@@ -87,8 +117,9 @@ void arch_mmu_pf_user(registers_t *regs, uintptr_t cr2) {
     }
 
     dprintf(ERR, "Stack trace:\n");
+    arch_mmu_pf_print_frame(regs->rip);
     uint64_t *rbp = (uint64_t*)regs->rbp;
-    for (int i = 0; i < 10 && rbp; i++) {
+    for (int i = 1; i <= 10 && rbp; i++) {
         if ((uintptr_t)rbp & 0x7) break;
 
         if (!arch_mmu_pf_readable((uintptr_t)rbp)) break;
@@ -99,9 +130,8 @@ void arch_mmu_pf_user(registers_t *regs, uintptr_t cr2) {
         }
 
         uint64_t rip = *(rbp + 1);
-        dprintf(ERR, "  [%d] 0x%016llX\n", i, rip);
+        arch_mmu_pf_print_frame(rip);
         rbp = (uint64_t*)*rbp;
-        if (((uintptr_t)rbp & 0xFFFF0000) == 0xdead0000) break;
     }
 
     // if (kargs_has("--do-core-dump")) {
@@ -121,7 +151,7 @@ void arch_mmu_pf_user(registers_t *regs, uintptr_t cr2) {
         signal_sendThreadInfo(current_cpu->current_thread, SIGSEGV, &info);
         return;
     }
-    
+
     process_exit(current_cpu->current_process, 1);
 }
 
@@ -143,9 +173,27 @@ int arch_mmu_pf(uintptr_t useless, registers_t *regs, extended_registers_t *regs
         .address = (uintptr_t)regs_extended->cr2
     };
 
-    // dprintf(DEBUG, "Page fault %p %016llX %x\n", regs_extended->cr2, regs->rip, regs->err_code);
-
     if (regs->err_code & ~(0x17)) goto _die;
+
+    // If we have a userspace context, the system can recover it.
+    // usercopy turns off interrupts, and it's only valid to do so if copying a userspace
+    // address and having setup a userctx. Still, you can't page in memory!
+    if (MMU_IS_USER(info.address) && current_cpu->userctx != NULL) {
+        // Attempt to process the current fault
+        int state = hal_setInterruptState(HAL_INTERRUPTS_ENABLED);
+        int res = vmm_fault(&info);
+        hal_setInterruptState(state);
+
+        if (res == VMM_FAULT_RESOLVED) {
+            return 0;
+        }
+
+        // Otherwise this was a bad fault
+        dprintf(WARN, "Bad userspace address %p is being recovered\n", info.address);
+        arch_restore_userfault(regs, -EFAULT, current_cpu->userctx);
+        current_cpu->userctx = NULL;
+        return 0;
+    }
 
     // vmm_fault takes a mutex of the space, so it must run with IRQs on
     // if IRQs are not on and this fault is for the kernel, kaboom
@@ -159,13 +207,12 @@ int arch_mmu_pf(uintptr_t useless, registers_t *regs, extended_registers_t *regs
     int fault_result;
     if (regs->rflags & (1 << 9)) {
         int state = hal_setInterruptState(HAL_INTERRUPTS_ENABLED);
-
         fault_result = vmm_fault(&info);
+        hal_setInterruptState(state);
+
         if (fault_result == VMM_FAULT_RESOLVED) {
             return 0;
         }
-
-        hal_setInterruptState(state);
     } else {
         fault_result = vmm_fault(&info);
         if (fault_result == VMM_FAULT_RESOLVED) {
@@ -457,6 +504,82 @@ mmu_page_t *arch_mmu_get_page(mmu_dir_t *dir, uintptr_t virt, bool allow_nonpres
 }
 
 /**
+ * @brief Descend into a lower page table
+ */
+static inline mmu_page_t *arch_mmu_descend(uint64_t ent) {
+    if ((ent&1) == 0) return NULL;
+    return (mmu_page_t*)TO_HHDM(MMU_PAGE_ADDR(ent));
+}
+
+/**
+ * @brief Get a page but don't bother allocating it
+ */
+static mmu_page_t *arch_mmu_get_page_fast(mmu_dir_t *dir, uintptr_t virt) {
+    if (!dir) dir = arch_mmu_dir();
+    mmu_page_t *pdpt = arch_mmu_descend(dir[MMU_PML4_INDEX(virt)]);
+    if (!pdpt) return NULL;
+    mmu_page_t *pd = arch_mmu_descend(pdpt[MMU_PDPT_INDEX(virt)]);
+    if (pd == NULL) return NULL;
+    mmu_page_t *pt = arch_mmu_descend(pd[MMU_PAGEDIR_INDEX(virt)]);
+    if (pt == NULL) return NULL;
+    return &pt[MMU_PAGETBL_INDEX(virt)];
+}
+
+/**
+ * @brief Get a bunch of pages
+ * @param dir The directory to get these pages within
+ * @param start Pointer to start of pages to get, will be written back to the actual start of the batch
+ * @param end Ending pointer to search at
+ * @param frames Output frames array
+ * @param capacity Capacity of output frames array
+ * @returns Number of pages got for this batch
+ * 
+ * Dear reader, you may ask "why does this function exist?"
+ * On a bright winter morning I was profiling GCC using my shit prof tools with bpftrace,
+ * and I stumbled upon a flamewall of vmm_clone() taking eons with arch_mmu_get_page().
+ * I thought to myself one of the reasons I was losing so much perf is because my lookup functions had no way to signify
+ * that the entire PDPT/PD/PT was empty and to skip all of those pages.
+ * So I wrote this little silly helper that finds and returns the first batch of pages.
+ */
+size_t arch_mmu_read_page_span(mmu_dir_t *dir, uintptr_t *start, uintptr_t end, uintptr_t *frames, size_t capacity) {
+    if (!dir) dir = arch_mmu_dir();
+
+    while (*start < end) {
+        uintptr_t addr = *start;
+        assert(MMU_IS_CANONICAL(addr));
+        uintptr_t skip = (1ULL << 39) - (addr & ((1ULL << 39) - 1));
+        mmu_page_t *pdpt = arch_mmu_descend(dir[MMU_PML4_INDEX(addr)]);
+
+        if (pdpt) {
+            skip = (1ULL << 30) - (addr & ((1ULL << 30) - 1));
+            assert(!(pdpt[MMU_PDPT_INDEX(addr)] & MMU_PAGE_FLAG_SIZE));
+
+            mmu_page_t *pd = arch_mmu_descend(pdpt[MMU_PDPT_INDEX(addr)]);
+            if (pd) {
+                skip = (1ULL << 21) - (addr & ((1ULL << 21) - 1));
+                assert(!(pd[MMU_PAGEDIR_INDEX(addr)] & MMU_PAGE_FLAG_SIZE));
+
+                mmu_page_t *pt = arch_mmu_descend(pd[MMU_PAGEDIR_INDEX(addr)]);
+                if (pt) {
+                    size_t index = MMU_PAGETBL_INDEX(addr);
+                    size_t count = min(capacity, (size_t)(512 - index));
+                    count = min(count, (size_t)((end - addr) / PAGE_SIZE));
+                    for (size_t i = 0; i < count; i++) {
+                        frames[i] = MMU_PAGE_ADDR(pt[index + i]);
+                    }
+
+                    return count;
+                }
+            }
+        }
+
+        *start += min(skip, end - addr);
+    }
+
+    return 0;
+}
+
+/**
  * @brief Map a physical address to a virtual address
  * @param dir The directory to map in (or NULL for current)
  * @param virt The virtual address to map
@@ -492,10 +615,43 @@ void arch_mmu_map(mmu_dir_t *dir, uintptr_t virt, uintptr_t phys, mmu_flags_t fl
 void arch_mmu_unmap(mmu_dir_t *dir, uintptr_t virt) {
     assert(MMU_IS_CANONICAL(virt));
 
-    mmu_page_t *pg = arch_mmu_get_page(dir, virt, false);
+    mmu_page_t *pg = arch_mmu_get_page_fast(dir, virt);
     if (!pg) return;
-    
+
     (*pg) = 0;
+}
+
+/**
+ * @brief Unmap consecutive pages
+ * @param dir Directory to unmap in, or NULL for current
+ * @param start Where to start unmapping from
+ * @param count How many pages to unmap
+ * @param old_frames Output array of count frame addresses (zero for no backing)
+ * Doesn't free memory but gets the frames and zeroes the entries so you can do a TLB shootdown first
+ */
+void arch_mmu_unmap_pages(mmu_dir_t *dir, uintptr_t start, size_t count, uintptr_t *old_frames) {
+    if (!dir) dir = arch_mmu_dir();
+
+    while (count) {
+        assert(MMU_IS_CANONICAL(start));
+        size_t span = min(count, (size_t)(512 - MMU_PAGETBL_INDEX(start)));
+        mmu_page_t *pte = arch_mmu_get_page_fast(dir, start);
+
+        if (pte) {
+            for (size_t i = 0; i < span; i++) {
+                old_frames[i] = MMU_PAGE_ADDR(pte[i]);
+                pte[i] = 0;
+            }
+        } else {
+            // getpage always returns a pointer to the PTE if the PT is present,
+            // so if it isn't then the entire PT is not present
+            memset(old_frames, 0, span * sizeof(*old_frames));
+        }
+
+        count -= span;
+        old_frames += span;
+        start += span * PAGE_SIZE;
+    }
 }
 
 /**
@@ -508,7 +664,7 @@ uintptr_t arch_mmu_physical(mmu_dir_t *dir, uintptr_t addr) {
     if (addr >= MMU_HHDM_REGION && addr < MMU_HHDM_REGION + MMU_HHDM_SIZE) return FROM_HHDM(addr);
 
     uintptr_t off = addr & 0xFFF;
-    mmu_page_t *page = arch_mmu_get_page(dir, addr, false);
+    mmu_page_t *page = arch_mmu_get_page_fast(dir, addr);
     if (!page) return 0x0;
 
     return ((uint64_t)(MMU_PAGE_ADDR(*page))) + off;
@@ -543,7 +699,7 @@ void arch_mmu_invalidate_range(uintptr_t start, uintptr_t end) {
  * @returns Flags, if the page is not present it just returns 0x0 so @c MMU_FLAG_PRESENT isn't set
  */
 mmu_flags_t arch_mmu_read_flags(mmu_dir_t *dir, uintptr_t addr) {
-    mmu_page_t *pg = arch_mmu_get_page(dir, addr, false);
+    mmu_page_t *pg = arch_mmu_get_page_fast(dir, addr);
     if (!pg) return 0;
 
     uint32_t flags = 0x0;
@@ -660,7 +816,7 @@ void arch_mmu_copy_kernel(mmu_dir_t *dir) {
  * @returns 0 on success, 1 on failure
  */
 int arch_mmu_setflags(mmu_dir_t *dir, uintptr_t i, mmu_flags_t flags) {
-    mmu_page_t *page = arch_mmu_get_page(dir, i, false);
+    mmu_page_t *page = arch_mmu_get_page_fast(dir, i);
     if (!page) return 1;
 
     // The page table exists but this entry has no frame behind it yet

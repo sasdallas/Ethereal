@@ -90,6 +90,16 @@ void arch_mmu_map(mmu_dir_t *dir, uintptr_t virt, uintptr_t phys, mmu_flags_t fl
 void arch_mmu_unmap(mmu_dir_t *dir, uintptr_t virt);
 
 /**
+ * @brief Unmap consecutive pages
+ * @param dir Directory to unmap in, or NULL for current
+ * @param start Where to start unmapping from
+ * @param count How many pages to unmap
+ * @param old_frames Output array of count frame addresses (zero for no backing)
+ * Doesn't free memory but gets the frames and zeroes the entries so you can do a TLB shootdown first
+ */
+void arch_mmu_unmap_pages(mmu_dir_t *dir, uintptr_t start, size_t count, uintptr_t *old_frames);
+
+/**
  * @brief Invalidate a page range
  * @param start Start of page range
  * @param end End of page range
@@ -111,6 +121,24 @@ mmu_flags_t arch_mmu_read_flags(mmu_dir_t *dir, uintptr_t addr);
  * @returns The physical address or 0x0 if the page is not mapped
  */
 uintptr_t arch_mmu_physical(mmu_dir_t *dir, uintptr_t addr);
+
+/**
+ * @brief Get a bunch of pages
+ * @param dir The directory to get these pages within
+ * @param start Pointer to start of pages to get, will be written back to the actual start of the batch
+ * @param end Ending pointer to search at
+ * @param frames Output frames array
+ * @param capacity Capacity of output frames array
+ * @returns Number of pages got for this batch
+ * 
+ * Dear reader, you may ask "why does this function exist?"
+ * On a bright winter morning I was profiling GCC using my shit prof tools with bpftrace,
+ * and I stumbled upon a flamewall of vmm_clone() taking eons with arch_mmu_get_page().
+ * I thought to myself one of the reasons I was losing so much perf is because my lookup functions had no way to signify
+ * that the entire PDPT/PD/PT was empty and to skip all of those pages.
+ * So I wrote this little silly helper that finds and returns the first batch of pages.
+ */
+size_t arch_mmu_read_page_span(mmu_dir_t *dir, uintptr_t *start, uintptr_t end, uintptr_t *frames, size_t capacity);
 
 /**
  * @brief Load new directory
