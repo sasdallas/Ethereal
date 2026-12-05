@@ -69,6 +69,7 @@ static int ext2_mount(vfs_filesystem_t *fs, vfs_mount_t *mount, char *src, unsig
     // Confirmed EXT2 filesystem, initialize it
     ext2_t *ext2 = kzalloc(sizeof(ext2_t));
     MUTEX_INIT(&ext2->sb_lock);
+    MUTEX_INIT(&ext2->sync_lock);
     memcpy(&ext2->sb, &sb, sizeof(ext2_sb_t));
     ext2->mount = mount;
     ext2->backing = backing;
@@ -254,6 +255,7 @@ static int ext2_syncSuperblock(ext2_t *fs) {
  */
 static int ext2_sync(vfs_mount_t *mount) {
     ext2_t *fs = mount->priv;
+    mutex_acquire(&fs->sync_lock);
 
     // first, sync all groups
     int r = 0;
@@ -277,6 +279,7 @@ static int ext2_sync(vfs_mount_t *mount) {
         r = err;
     }
 
+    mutex_release(&fs->sync_lock);
     return r;
 }
 

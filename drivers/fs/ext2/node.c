@@ -220,30 +220,44 @@ static int ext2_insertNode(vfs_inode_t *parent, char *name, mode_t mode, vfs_ino
         else n->ino.dbp[1] = (uint32_t)dev;
     }
 
+    if (type == VFS_DIRECTORY) {
+        r = ext2_dirInsert(n, ".", ino, VFS_DIRECTORY);
+        if (r != 0) {
+            LOG(ERR, "Failed to create '.' entry in directory (error code %d)\n", r);
+            goto _error;
+        }
+        
+        r = ext2_dirInsert(n, "..", parent->attr.ino, VFS_DIRECTORY);
+        if (r != 0) {
+            LOG(ERR, "Failed to create '..' entry in directory (error code %d)\n", r);
+            goto _error;
+        }
+    }
+
     r = ext2_flushNode(n);
     if (r != 0) {
-        // TODO call ext2_freeInode
         LOG(ERR, "Failed to flush inode (error code %d)\n", r);
-        ext2_markError(fs);
-        ext2_freeNode(n);
-        return r;
+        goto _error;
     }
 
     // Insert into directory
     NODE_START_WRITE(dir);
     r = ext2_dirInsert(dir, name, ino, type);
     if (r == 0) {
+        if (type == VFS_DIRECTORY) {
+            dir->ino.nlink++;
+            parent->attr.nlink = dir->ino.nlink;
+            dir->dirty = true;
+        }
+
         parent->attr.size = ext2_size(fs, &dir->ino);
         if (ext2_flushNode(dir) != 0) ext2_markError(fs);
     }
     NODE_FINISH_WRITE(dir);
 
     if (r != 0) {
-        // TODO call ext2_freeInode
         LOG(ERR, "ext2_dirInsert failed with error code %d\n", r);
-        ext2_markError(fs);
-        ext2_freeNode(n);
-        return r;
+        goto _error;
     }
 
     // Finish it up
@@ -261,6 +275,21 @@ static int ext2_insertNode(vfs_inode_t *parent, char *name, mode_t mode, vfs_ino
     vfs_createdInode(i);
     *output = i;
     return 0;
+
+_error:
+    if (ext2_truncateInternal(n, 0) == 0) {
+        n->ino.nlink = 0;
+        n->ino.dtime = VFS_NOW();
+        n->dirty = true;
+
+        if (ext2_flushNode(n) == 0) {
+            ext2_freeInode(fs, ino, (type == VFS_DIRECTORY));
+        }
+    }
+
+    ext2_markError(fs);
+    ext2_freeNode(n);
+    return r;
 }
 
 /**** VFS ****/
@@ -333,35 +362,7 @@ static int ext2_create(vfs_inode_t *parent, char *name, mode_t mode, vfs_inode_t
 }
 
 static int ext2_mkdir(vfs_inode_t *parent, char *name, mode_t mode, vfs_inode_t **output) {
-    ext2_node_t *n = parent->priv;
-    ext2_t *fs = n->fs;
-
-    // create the directory
-    ext2_node_t *child;
-    int r = ext2_insertNode(parent, name, mode, VFS_DIRECTORY, 0, output, &child);
-    if (r != 0) {
-        return r;
-    }
-
-    // add the . and .. entries
-    NODE_START_WRITE(child);
-    r = ext2_dirInsert(child, ".", child->num, VFS_DIRECTORY);
-    if (r == 0) {
-        r = ext2_dirInsert(child, "..", parent->attr.ino, VFS_DIRECTORY);
-    }
-    if (r != 0) ext2_markError(fs);
-    NODE_FINISH_WRITE(child);
-
-    // update the linkage
-    NODE_START_WRITE(n);
-    n->ino.nlink++;
-    parent->attr.nlink = n->ino.nlink;
-    n->dirty = true;
-    if (ext2_flushNode(n) != 0) ext2_markError(fs);
-    NODE_FINISH_WRITE(n);
-
-    (*output)->attr.size = ext2_size(fs, &child->ino);
-    return r;
+    return ext2_insertNode(parent, name, mode, VFS_DIRECTORY, 0, output, NULL);
 }
 
 static int ext2_unlink(vfs_inode_t *inode, vfs_inode_t *child, char *name) {
@@ -390,6 +391,10 @@ static int ext2_unlink(vfs_inode_t *inode, vfs_inode_t *child, char *name) {
     nlink_t lnk = is_dir ? 2 : 1;
     if (c->ino.nlink >= lnk) c->ino.nlink -= lnk;
     else c->ino.nlink = 0;
+
+    if (c->ino.nlink == 0) {
+        c->ino.dtime = VFS_NOW();
+    }
 
     // finished, flush node and check
     c->dirty = true;
@@ -676,6 +681,7 @@ _unlock:
             NODE_START_WRITE(vn);
             vn->ino.nlink = vn->ino.nlink > links ? vn->ino.nlink - links : 0;
             vn->ino.ctime = VFS_NOW();
+            if (vn->ino.nlink == 0) vn->ino.dtime = vn->ino.ctime;
             vn->dirty = true;
             victim->attr.nlink = vn->ino.nlink;
             victim->attr.ctime = vn->ino.ctime;
@@ -821,44 +827,25 @@ static void ext2_copyRange(page_range_t *r, size_t pos, char *buffer, size_t len
     }
 }
 
-// this is a little silly helper
-// runs that are not page aligned, i.e. those that are starting on an odd block in an fs with blksize < PAGE_SIZE
-// must be page-aligned for cache operations on them. so we use a bounce page to move it
-static int ext2_bounce(ext2_t *fs, page_range_t *r, size_t pos, loff_t disk, size_t len, bool write) {
-    uintptr_t page = pmm_allocatePage(ZONE_DEFAULT);
-
-    char *tmp = (char*)arch_mmu_remap_physical(page, PAGE_SIZE, REMAP_TEMPORARY);
-    int ret = 0;
-
+static int ext2_doRun(ext2_t *fs, page_range_t *r, size_t pos, loff_t disk, size_t len, bool write) {
     while (len) {
-        loff_t aligned = disk & ~((loff_t)PAGE_SIZE - 1);
-        size_t skip = (size_t)(disk - aligned);
+        size_t skip = disk & (PAGE_SIZE - 1);
         size_t chunk = min(len, PAGE_SIZE - skip);
+        uint64_t page = disk / PAGE_SIZE;
+        ext2_buffer_t *buffer = (write && chunk == PAGE_SIZE) ? ext2_bcacheGetZero(fs, page) : ext2_bcacheGet(fs, page);
+        if (!buffer) return -EIO;
 
-        if (write && (skip || chunk != PAGE_SIZE)) {
-            ret = ext2_bio(fs, aligned, &page, 1, false);
-            if (ret != 0) break;
-        } else if (!write) {
-            ret = ext2_bio(fs, aligned, &page, 1, false);
-            if (ret != 0) break;
-        }
+        ext2_copyRange(r, pos, buffer->data + skip, chunk, !write);
+        if (write) buffer->dirty = true;
 
-        if (write) {
-            ext2_copyRange(r, pos, tmp + skip, chunk, false);
-            ret = ext2_bio(fs, aligned, &page, 1, true);
-            if (ret != 0) break;
-        } else {
-            ext2_copyRange(r, pos, tmp + skip, chunk, true);
-        }
+        ext2_bcacheFinish(fs, buffer);
 
         disk += chunk;
         pos += chunk;
         len -= chunk;
     }
 
-    arch_mmu_unmap_physical((uintptr_t)tmp, PAGE_SIZE);
-    pmm_freePage(page);
-    return ret;
+    return 0;
 }
 
 static int ext2_read_range(vfs_inode_t *inode, page_range_t *r) {
@@ -899,23 +886,8 @@ static int ext2_read_range(vfs_inode_t *inode, page_range_t *r) {
             continue;
         }
 
-        // read em all
         loff_t disk = EXT2_BLOCK_TO_DISK(fs, ext.pblk);
-        size_t avail = min(ebyte, total - pos);
-
-        if ((pos % PAGE_SIZE) == 0 && (disk % PAGE_SIZE) == 0 && avail >= PAGE_SIZE) {
-            // this is page aligned, just DMA it in
-            size_t npg = avail / PAGE_SIZE;
-
-            ret = ext2_bio(fs, disk, &r->pages[pos / PAGE_SIZE], npg, false);
-            if (ret != 0) break;
-
-            pos += npg * PAGE_SIZE;
-            continue;
-        }
-
-        // damn this is not page aligned, bounce it
-        ret = ext2_bounce(fs, r, pos, disk, run, false);
+        ret = ext2_doRun(fs, r, pos, disk, run, false);
         if (ret != 0) break;
 
         pos += run;
@@ -944,7 +916,7 @@ static int ext2_write_range(vfs_inode_t *inode, page_range_t *r) {
     }
 
     // write loop, general idea is the same as read_range:
-    // get as many pages as possible into an extent, then write out one extent at a time, bouncing if nonaligned
+    // map and write one extent at a time
     size_t total = (size_t)min((uint64_t)(r->npages * PAGE_SIZE), limit - (uint64_t)r->offset);
     size_t pos = 0;
     int ret = 0;
@@ -962,18 +934,14 @@ static int ext2_write_range(vfs_inode_t *inode, page_range_t *r) {
         size_t run = min(total - pos, (size_t)ext.len << fs->blkshift);
         loff_t disk = EXT2_BLOCK_TO_DISK(fs, ext.pblk);
 
-        // if its page aligned, we can directly submit it to ext2_bio(), else a bounce is needed
-        if ((pos % PAGE_SIZE) == 0 && (disk % PAGE_SIZE) == 0 && run >= PAGE_SIZE) {
-            size_t npages = run / PAGE_SIZE;
-            ret = ext2_bio(fs, disk, &r->pages[pos / PAGE_SIZE], npages, true);
-            if (ret != 0) goto _finish;
-
-            pos += npages * PAGE_SIZE;
-        } else {
-            ret = ext2_bounce(fs, r, pos, disk, run, true);
-            if (ret != 0) break;
-            pos += run;
+        if (!ext.pblk) {
+            ret = -EIO;
+            break;
         }
+
+        ret = ext2_doRun(fs, r, pos, disk, run, true);
+        if (ret != 0) break;
+        pos += run;
     }
 
 _finish:

@@ -25,6 +25,7 @@
 typedef struct ext2_location {
     uint32_t *ptrs;
     ext2_buffer_t *buf;
+    uint32_t block; // physical pointer block, or zero for inode pointers
     uint32_t idx;
     size_t navail; // size of pointers array and amount remaining
 } ext2_location_t;
@@ -146,6 +147,7 @@ static int ext2_locate(ext2_node_t *node, uint32_t lblk, bool alloc, ext2_locati
 
     loc->ptrs = NULL;
     loc->buf = NULL;
+    loc->block = 0;
     loc->idx = 0;
     loc->navail = 0;
 
@@ -170,6 +172,7 @@ static int ext2_locate(ext2_node_t *node, uint32_t lblk, bool alloc, ext2_locati
         loc->navail = (p - i);
         if (blk == 0) return 0;
 
+        loc->block = blk;
         loc->ptrs = (uint32_t*)ext2_blockGet(fs, blk, &loc->buf);
         if (!loc->ptrs) return -EIO;
 
@@ -196,6 +199,7 @@ static int ext2_locate(ext2_node_t *node, uint32_t lblk, bool alloc, ext2_locati
         loc->navail = (p - (i % p));
         if (!leaf) return 0;
 
+        loc->block = leaf;
         loc->ptrs = (uint32_t*)ext2_blockGet(fs, leaf, &loc->buf);
         if (!loc->ptrs) return -EIO;
 
@@ -231,6 +235,7 @@ static int ext2_locate(ext2_node_t *node, uint32_t lblk, bool alloc, ext2_locati
         loc->navail = (p - (i % p));
         if (!leaf) return 0;
 
+        loc->block = leaf;
         loc->ptrs = (uint32_t*)ext2_blockGet(fs, leaf, &loc->buf);
         if (!loc->ptrs) return -EIO;
 
@@ -308,13 +313,28 @@ int ext2_map(ext2_node_t *n, uint32_t lblk, uint32_t want, bool alloc, ext2_exte
         hint = ext2_hint(n);
     }
 
-    // Allocate
+    // Loading an allocation bitmap can need the same cache page as this
+    // indirect block
+    ext2_finishLoc(fs, &loc);
+
     uint32_t start;
     size_t got;
     r = ext2_alloc(fs, hint, len, &start, &got);
-    if (r != 0) {
+    if (r != 0) return r;
+
+    // HACK ALARM
+    // We still have the inode's write lock, and because we had to drop the location
+    // buffer before calling ext2_alloc, we're out a stable loc. We should re-read the location's
+    // block to get the updated pointer array.
+    if (loc.block) {
+        loc.ptrs = (uint32_t*)ext2_blockGet(fs, loc.block, &loc.buf);
+    }
+
+    if (!loc.ptrs || loc.ptrs[loc.idx] != 0) {
         ext2_finishLoc(fs, &loc);
-        return r;
+        ext2_freeBlocks(fs, start, got);
+        ext2_markError(fs);
+        return -EIO;
     }
 
     // Move them into the pointer array

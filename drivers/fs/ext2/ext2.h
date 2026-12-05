@@ -17,6 +17,7 @@
 /**** INCLUDES ****/
 #include "ext2_structures.h"
 #include <kernel/fs/vfs_new.h>
+#include <kernel/mm/cache.h>
 #include <structs/list.h>
 #include <stdint.h>
 
@@ -73,6 +74,7 @@ typedef struct ext2 {
 
     ext2_sb_t sb;
     mutex_t sb_lock;
+    mutex_t sync_lock;
     bool sb_dirty;
 
     size_t blksize;
@@ -164,6 +166,7 @@ static inline int ext2_flushNode(ext2_node_t *n) {
     int r = ext2_inodeWrite(n->fs, n->num, &n->ino);
     if (r != 0) return r;
     n->dirty = false;
+    cache_requestSync();
     return 0;
 }
 

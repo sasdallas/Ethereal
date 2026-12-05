@@ -17,7 +17,9 @@ long sys_fsync(int fd) {
     vfs_file_t *f = GET_FD_OR_ERROR(fd);
     int r = 0;
 
-    if (f->inode->cache) {
+    if (f->ops && f->ops->fsync) {
+        r = f->ops->fsync(f);
+    } else if (f->inode->cache) {
         r = cache_syncInode(f->inode);
     }
     

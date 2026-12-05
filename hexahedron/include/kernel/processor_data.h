@@ -87,6 +87,8 @@ typedef struct processor {
     tasklet_cpu_t *tasklet;                 // Tasklet data
     timer_device_t *timer_dev;              // Selected timer device
     cpu_times_t times;                      // CPU times
+
+    arch_userfault_context_t *userctx;      // Usermode fault context
 } processor_t;
 
 /* Ensure these are right */

@@ -204,8 +204,6 @@ int ext2_alloc(ext2_t *fs, uint32_t preferred, size_t want, uint32_t *start, siz
 
         fs->alloc_hint = g;
         *got = (size_t)n;
-
-        cache_requestSync();
         return 0;
     }
 
@@ -261,7 +259,6 @@ int ext2_allocInode(ext2_t *fs, uint32_t b_group, bool dir, ino_t *out) {
         mutex_release(&fs->sb_lock);
 
         *out = (ino_t)(best_start + (g * fs->sb.bg_ino_count) + 1);
-        cache_requestSync();
         return 0;
     }
 
@@ -304,7 +301,6 @@ int ext2_freeBlocks(ext2_t *fs, uint32_t start, size_t count) {
     fs->sb_dirty = true;
     mutex_release(&fs->sb_lock);
 
-    cache_requestSync();
     return 0;
 }
 
