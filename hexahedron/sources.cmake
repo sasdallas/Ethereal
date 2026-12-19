@@ -164,7 +164,6 @@ list(APPEND __TASK_SOURCES
     task/thread.c
     task/workqueue.c
     task/itimer.c
-    task/usercopy.c
 )
 
 list(APPEND __SYSCALL_SOURCES
